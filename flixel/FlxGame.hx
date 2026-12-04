@@ -842,7 +842,7 @@ class FlxGame extends Sprite
 	dynamic function getTimer():Float
 	{
 		// expensive, only call if necessary
-		return Lib.getTimer();
+		return Application.current.getCurrentTime();
 	}
 }
 
