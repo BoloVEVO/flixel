@@ -10,8 +10,7 @@ import flixel.sound.FlxSound;
 import flixel.sound.FlxSoundGroup;
 import massive.munit.Assert;
 import openfl.media.Sound;
-import openfl.media.SoundChannel;
-import openfl.media.SoundTransform;
+import lime.media.AudioSource;
 
 
 // null safety breaks on 4.2
@@ -27,6 +26,8 @@ class FlxSoundTest extends FlxTest
 	var sound1:FlxSound = new FlxSound();
 	var sound2:FlxSound = new FlxSound();
 	var group:FlxSoundGroup = new FlxSoundGroup();
+	var playbackTimes:Map<AudioSource, Float> = [];
+	var playbackOffsets:Map<AudioSource, Float> = [];
 	
 	@Before
 	function before()
@@ -38,6 +39,9 @@ class FlxSoundTest extends FlxTest
 		sound1 = new FlxSound();
 		sound2 = new FlxSound();
 		group = new FlxSoundGroup();
+		playbackTimes = [];
+		playbackOffsets = [];
+		FlxG.signals.preUpdate.add(advanceSounds);
 		group.add(sound1);
 		group.add(sound2);
 		FlxG.plugins.addPlugin(sound1);
@@ -46,6 +50,7 @@ class FlxSoundTest extends FlxTest
 	
 	override function after()
 	{
+		FlxG.signals.preUpdate.remove(advanceSounds);
 		super.after();
 		
 		FlxG.plugins.remove(sound1);
@@ -54,6 +59,35 @@ class FlxSoundTest extends FlxTest
 		sound1.destroy();
 	}
 	
+	@:access(flixel.sound.FlxSound)
+	function advanceSounds()
+	{
+		for (sound in [sound1, sound2])
+		{
+			final source = sound._source;
+			if (source == null || !sound.playing)
+				continue;
+			if (!playbackOffsets.exists(source) || playbackOffsets[source] != source.offset)
+			{
+				playbackTimes.remove(source);
+				playbackOffsets[source] = source.offset;
+			}
+			var previous:Float = 0;
+			if (playbackTimes.exists(source))
+				previous = cast playbackTimes[source];
+			final pitch = #if FLX_PITCH sound.pitch #else 1.0 #end;
+			final time = previous + FlxG.elapsed * 1000 * pitch;
+			playbackTimes[source] = time;
+			if (time + source.offset >= sound.length)
+			{
+				playbackTimes.remove(source);
+				source.onComplete.dispatch();
+			}
+			else
+				source.currentTime = time;
+		}
+	}
+
 	@Test // #1511
 	function testLoadInvalidSoundPathNoCrash()
 	{
@@ -127,9 +161,7 @@ class FlxSoundTest extends FlxTest
 			Assert.assertionCount++;
 		else
 		{
-			@:privateAccess
-			final channel = sound1._channel;
-			Assert.fail('Expected sound to finish playing, but sound is at ${channel.position}/${sound1.length}');
+			Assert.fail('Expected sound to finish playing, but sound is at ${sound1.time}/${sound1.length}');
 		}
 	}
 	#end
@@ -219,6 +251,29 @@ class FlxSoundTest extends FlxTest
 	}
 	
 	@Test
+	@:access(flixel.sound.FlxSound)
+	function testSourceReuseAndCompletion()
+	{
+		sound1.load(silence1k1).setup(1.0, true);
+		final source = sound1._source;
+		Assert.isNotNull(source);
+		sound1.play();
+		Assert.areEqual(source, sound1._source);
+		sound1.pause();
+		Assert.isFalse(sound1.playing);
+		Assert.areEqual(source, sound1._source);
+		sound1.resume();
+		Assert.areEqual(source, sound1._source);
+		source.onComplete.dispatch();
+		Assert.areEqual(1, sound1.loopCount);
+		Assert.areEqual(source, sound1._source);
+		sound1.onComplete = () -> { sound1.stop(); };
+		source.onComplete.dispatch();
+		Assert.isFalse(sound1.playing);
+		Assert.areEqual(source, sound1._source);
+	}
+
+	@Test
 	function testSetup()
 	{
 		final func = ()->{}
@@ -257,36 +312,35 @@ class FlxSoundTest extends FlxTest
 	function testProximity()
 	{
 		sound1.load(silence100).setup(0.5, true).play();
-		final transform = sound1._transform;
 		final object = new FlxObject(50, 50, 1, 1);
 		
 		sound1.proximity(50, 50, object, 50, false);
 		sound1.update(FlxG.elapsed);
 		
-		FlxAssert.areNear(0.5, transform.volume);
+		FlxAssert.areNear(0.5, sound1.calcTransformVolume());
 		
 		sound1.proximity(75, 50, object, 50, false);
 		sound1.update(FlxG.elapsed);
 		
 		FlxAssert.areNear(0.5, sound1.volume);
-		FlxAssert.areNear(0.25, transform.volume);
+		FlxAssert.areNear(0.25, sound1.calcTransformVolume());
 		FlxAssert.areNear(0.0, sound1.pan);
 		
 		sound1.proximity(150, 50, object, 50, false);
 		sound1.update(FlxG.elapsed);
 		
-		FlxAssert.areNear(0.0, transform.volume);
+		FlxAssert.areNear(0.0, sound1.calcTransformVolume());
 		
 		sound1.proximity(75, 50, object, 50, true);
 		sound1.update(FlxG.elapsed);
 		
-		FlxAssert.areNear(0.25, transform.volume);
+		FlxAssert.areNear(0.25, sound1.calcTransformVolume());
 		FlxAssert.areNear(0.5, sound1.pan);
 		
 		sound1.proximity(25, 50, object, 50, true);
 		sound1.update(FlxG.elapsed);
 		
-		FlxAssert.areNear(0.25, transform.volume);
+		FlxAssert.areNear(0.25, sound1.calcTransformVolume());
 		FlxAssert.areNear(-0.5, sound1.pan);
 	}
 	
@@ -595,59 +649,5 @@ class DebugSound extends Sound
 		return this;
 	}
 	
-	var debugElapsed = 0.0;
-	var debugStartTime = 0.0;
-	var debugChannel:Null<SoundChannel> = null;
-	override function play(startTime:Float = 0.0, loops:Int = 0, sndTransform:SoundTransform = null):SoundChannel
-	{
-		if (log) trace('play($startTime, $loops, $sndTransform');
-		
-		debugChannel = super.play(startTime, loops, sndTransform);
-		debugStartTime = startTime;
-		debugElapsed = 0.0;
-		FlxG.signals.preUpdate.add(onStep);
-		return debugChannel;
-	}
-	
-	function onStep()
-	{
-		if (debugChannel == null)
-			return;
-		
-		#if FLX_PITCH
-		@:privateAccess
-		final source = #if (openfl < "9.3.2") debugChannel.__source #else debugChannel.__audioSource #end;
-		if (source == null)
-			return;
-		final pitch = source.pitch;
-		#else
-		final pitch = 1.0;
-		#end
-		
-		
-		debugElapsed += FlxG.elapsed * pitch;
-		final position = Std.int(1000 * debugElapsed) + debugStartTime;
-		if (position < length)
-		{
-			debugChannel.position = position;
-			if (log)
-				trace('step: ${debugChannel.position}');
-		}
-		else
-		{
-			debugChannel.position = length;
-			debugChannel.dispatchEvent(new openfl.events.Event(openfl.events.Event.SOUND_COMPLETE));
-			if (log)
-				trace('complete');
-		}
-		
-		// @:privateAccess 
-		// trace('step: $debugPosition-${debugChannel.position} valid: ${debugChannel.__isValid}');
-	}
-	
-	public function destroy()
-	{
-		FlxG.signals.preUpdate.remove(onStep);
-	}
 }
 #end

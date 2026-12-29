@@ -10,8 +10,8 @@ import flixel.util.FlxStringUtil;
 import openfl.events.Event;
 import openfl.events.IEventDispatcher;
 import openfl.media.Sound;
-import openfl.media.SoundChannel;
-import openfl.media.SoundTransform;
+import lime.media.AudioBuffer;
+import lime.media.AudioSource;
 import openfl.net.URLRequest;
 import openfl.utils.ByteArray;
 
@@ -55,14 +55,14 @@ class FlxSound extends FlxBasic
 	/**
 	 * Just the amplitude of the left stereo channel
 	 * 
-	 * **Note:** This only works when targeting flash
+	 * **Note:** Lime does not expose channel peak levels, so this is always zero.
 	 */
 	public var amplitudeLeft(default, null):Float;
 	
 	/**
 	 * Just the amplitude of the right stereo channel
 	 * 
-	 * **Note:** This only works when targeting flash
+	 * **Note:** Lime does not expose channel peak levels, so this is always zero.
 	 */
 	public var amplitudeRight(default, null):Float;
 	
@@ -172,15 +172,13 @@ class FlxSound extends FlxBasic
 	 */
 	var _sound:Null<Sound> = null;
 	
-	/**
-	 * Internal tracker for a Flash sound channel object.
-	 */
-	var _channel:SoundChannel;
-	
-	/**
-	 * Internal tracker for a Flash sound transform object.
-	 */
-	var _transform:SoundTransform;
+	/** The Lime audio source for the current playback. */
+	var _source:AudioSource;
+	var _buffer:AudioBuffer;
+	var _pan:Float = 0;
+	var _playing:Bool = false;
+	var _pendingPlay:Bool = false;
+	var _pendingTime:Float = 0;
 	
 	/**
 	 * Internal tracker for whether the sound is paused or not (not the same as stopped).
@@ -193,7 +191,7 @@ class FlxSound extends FlxBasic
 	var _volume:Float;
 	
 	/**
-	 * Internal tracker for sound channel position.
+	 * Internal tracker for playback position.
 	 */
 	var _time:Float = 0;
 	
@@ -271,9 +269,7 @@ class FlxSound extends FlxBasic
 		amplitudeRight = 0;
 		autoDestroy = false;
 		
-		if (_transform == null)
-			_transform = new SoundTransform();
-		_transform.pan = 0;
+		_pan = 0;
 	}
 	
 	override public function destroy():Void
@@ -282,20 +278,21 @@ class FlxSound extends FlxBasic
 		if (group != null)
 			group.remove(this);
 		
-		_transform = null;
 		exists = false;
 		active = false;
 		_target = null;
 		name = null;
 		artist = null;
 		
-		if (_channel != null)
+		cleanupSource();
+		if (_source != null)
 		{
-			_channel.removeEventListener(Event.SOUND_COMPLETE, stopped);
-			_channel.stop();
-			_channel = null;
+			_source.onComplete.remove(stopped);
+			_source.dispose();
+			_source = null;
 		}
-		
+		_buffer = null;
+
 		if (_sound != null)
 		{
 			_sound.removeEventListener(Event.ID3, gotID3);
@@ -321,12 +318,18 @@ class FlxSound extends FlxBasic
 		if (!playing)
 			return;
 			
-		_time = _channel.position;
+		if (_source == null)
+			return;
+		_time = _source.currentTime + _source.offset;
 		
 		updateProximity();
 		
 		if (endTime != null && _time >= endTime)
 			stopped();
+		#if flash
+		else if (_length > 0 && _time >= _length)
+			stopped();
+		#end
 	}
 	
 	function updateProximity()
@@ -344,7 +347,7 @@ class FlxSound extends FlxBasic
 			if (_proximityPan)
 			{
 				final xDiff = (x - _target.x) / _radius;
-				_transform.pan = FlxMath.bound(xDiff, -1, 1);
+				_pan = FlxMath.bound(xDiff, -1, 1);
 			}
 		}
 		
@@ -378,6 +381,9 @@ class FlxSound extends FlxBasic
 	function loadHelper(asset:FlxSoundAsset, destroy = false, allowCache = true, addExt = false):FlxSound
 	{
 		cleanup(destroy);
+		if (_sound != null)
+			_sound.removeEventListener(Event.ID3, gotID3);
+		_buffer = null;
 		
 		_sound = asset.resolveSound(allowCache, addExt);
 		if (_sound != null)
@@ -458,9 +464,11 @@ class FlxSound extends FlxBasic
 		{
 			sound.removeEventListener(e.type, loadCallback);
 			// Check if the sound was destroyed before calling. Weak ref doesn't guarantee GC.
-			if (sound == e.target)
+			if (sound == e.target && sound == _sound)
 			{
-				_length = sound.length;
+				onSoundSet();
+				if (_pendingPlay)
+					startSound(_pendingTime);
 				if (onLoad != null)
 					onLoad();
 			}
@@ -571,6 +579,7 @@ class FlxSound extends FlxBasic
 		this.looped = looped;
 		this.autoDestroy = autoDestroy;
 		this.onComplete = onComplete;
+		initSource();
 		updateTransform();
 		exists = true;
 		#if FLX_PITCH
@@ -652,7 +661,7 @@ class FlxSound extends FlxBasic
 		if (!playing)
 			return this;
 			
-		_time = _channel.position;
+		_time = _source != null ? _source.currentTime + _source.offset : _pendingTime;
 		_paused = true;
 		cleanup(false, false);
 		return this;
@@ -731,31 +740,23 @@ class FlxSound extends FlxBasic
 	}
 	
 	/**
-	 * Call after adjusting the volume to update the sound channel's settings.
+	 * Call after adjusting the volume to update the audio source.
 	 */
 	@:allow(flixel.sound.FlxSoundGroup)
 	function updateTransform():Void
 	{
-		_transform.volume = calcTransformVolume();
-		
-		if (_channel != null)
-			_channel.soundTransform = _transform;
-		
-		if (_transform.volume > 0)
+		if (_source != null #if flash && _playing #end)
 		{
-			if (_channel != null)
-			{
-				amplitudeLeft = _channel.leftPeak * volume;
-				amplitudeRight = _channel.rightPeak * volume;
-				amplitude = (amplitudeLeft + amplitudeRight) * 0.5;
-			}
+			_source.gain = calcTransformVolume();
+			final position = _source.position;
+			final pan = FlxMath.bound(_pan, -1, 1);
+			position.x = pan;
+			position.z = -Math.sqrt(1 - pan * pan);
+			_source.position = position;
 		}
-		else
-		{
-			amplitudeLeft = 0;
-			amplitudeRight = 0;
-			amplitude = 0;
-		}
+		amplitudeLeft = 0;
+		amplitudeRight = 0;
+		amplitude = 0;
 	}
 	
 	function calcTransformVolume():Float
@@ -774,39 +775,52 @@ class FlxSound extends FlxBasic
 	
 	/**
 	 * An internal helper function used to attempt to start playing
-	 * the sound and populate the _channel variable.
+	 * the sound using its initialized audio source.
 	 */
 	function startSound(StartTime:Float):Void
 	{
 		if (_sound == null)
 			return;
-			
+
 		_time = StartTime;
 		_paused = false;
-		_channel = _sound.play(_time, 0, _transform);
-		if (_channel != null)
+		if (_buffer == null)
 		{
-			#if FLX_PITCH
-			pitch = _pitch;
-			#end
-			_channel.addEventListener(Event.SOUND_COMPLETE, stopped);
+			_pendingPlay = true;
+			_pendingTime = StartTime;
 			active = true;
+			return;
 		}
-		else
-		{
-			exists = false;
-			active = false;
-		}
+		_pendingPlay = false;
+		_playing = true;
+		_source.offset = StartTime;
+		_source.currentTime = 0;
+		#if !flash
+		updateTransform();
+		#if FLX_PITCH
+		_source.pitch = _pitch;
+		#end
+		#end
+		_source.play();
+		#if flash
+		updateTransform();
+		#end
+		active = true;
 	}
 	
 	/**
 	 * An internal helper function used to help Flash
 	 * clean up finished sounds or restart looped sounds.
 	 */
-	function stopped(?_):Void
+	function stopped():Void
 	{
+		if (!_playing)
+			return;
+		final source = _source;
 		if (onComplete != null)
 			onComplete();
+		if (!_playing || _source != source)
+			return;
 		
 		if (looped && (loopUntil == -1 || loopCount < loopUntil))
 		{
@@ -824,7 +838,7 @@ class FlxSound extends FlxBasic
 	
 	/**
 	 * An internal helper function used to help Flash clean up (and potentially re-use) finished sounds.
-	 * Will stop the current sound and destroy the associated SoundChannel, plus,
+	 * Will stop the current audio source, plus,
 	 * any other commands ordered by the passed in parameters.
 	 *
 	 * @param  destroySound    Whether or not to destroy the sound. If this is true,
@@ -839,13 +853,8 @@ class FlxSound extends FlxBasic
 			return;
 		}
 		
-		if (_channel != null)
-		{
-			_channel.removeEventListener(Event.SOUND_COMPLETE, stopped);
-			_channel.stop();
-			_channel = null;
-		}
-		
+		cleanupSource();
+
 		active = false;
 		
 		if (resetPosition)
@@ -856,9 +865,41 @@ class FlxSound extends FlxBasic
 		}
 	}
 	
+	function initSource():Void
+	{
+		if (_source != null && _source.buffer != _buffer)
+		{
+			_source.onComplete.remove(stopped);
+			_source.dispose();
+			_source = null;
+		}
+		if (_source == null && _buffer != null)
+		{
+			_source = new AudioSource(_buffer);
+			_source.onComplete.add(stopped);
+		}
+	}
+
+	function cleanupSource():Void
+	{
+		_pendingPlay = false;
+		_playing = false;
+		if (_source != null)
+			_source.stop();
+	}
+
 	function onSoundSet()
 	{
 		_sound.addEventListener(Event.ID3, gotID3);
+		#if flash
+		if (_buffer == null || _buffer.src != _sound)
+		{
+			_buffer = new AudioBuffer();
+			_buffer.src = _sound;
+		}
+		#else
+		@:privateAccess _buffer = _sound.__buffer;
+		#end
 		_length = _sound.length;
 		endTime = _length;
 	}
@@ -912,7 +953,7 @@ class FlxSound extends FlxBasic
 	
 	inline function get_playing():Bool
 	{
-		return _channel != null;
+		return _playing || _pendingPlay;
 	}
 	
 	inline function get_volume():Float
@@ -935,38 +976,28 @@ class FlxSound extends FlxBasic
 	
 	function set_pitch(v:Float):Float
 	{
-		if (_channel != null)
-		{
-			#if (openfl < "9.3.2")
-			@:privateAccess
-			if (_channel.__source != null)
-				_channel.__source.pitch = v;
-			#else
-			@:privateAccess
-			if (_channel.__audioSource != null)
-				_channel.__audioSource.pitch = v;
-			#end
-		}
-			
+		if (_source != null)
+			_source.pitch = v;
+
 		return _pitch = v;
 	}
 	#end
 	
 	inline function get_pan():Float
 	{
-		return _transform.pan;
+		return _pan;
 	}
 	
 	inline function set_pan(pan:Float):Float
 	{
-		_transform.pan = pan;
+		_pan = pan;
 		updateTransform();
 		return pan;
 	}
 	
 	inline function get_time():Float
 	{
-		return (playing) ? _channel.position : _time;
+		return _playing ? _source.currentTime + _source.offset : _time;
 	}
 	
 	function set_time(time:Float):Float
